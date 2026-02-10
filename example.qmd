@@ -179,6 +179,8 @@ ttm <- travel_time_matrix(network,
                             as.POSIXct("09-02-2026 16:00:00", 
                                        format = "%d-%m-%Y %H:%M:%S"),
                           max_trip_duration = 600)
+
+stop_r5()
 ```
 
 ## Calculate accessibility

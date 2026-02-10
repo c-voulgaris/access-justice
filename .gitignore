@@ -1,0 +1,12 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+
+# R5R files
+*.mapdb
+*.mapdb.p
+*.log
+*.dat
+*.json

@@ -1,0 +1,401 @@
+---
+title: "Accessibilty Equity Example"
+format:
+ html:
+   self-contained: true
+   theme: minty
+   toc: true
+   toc-location: left
+editor: visual
+---
+
+## Load libraries
+
+We will use the following libraries:
+
+```{r, warning=FALSE, message=FALSE, results='hide'}
+library(tidyverse)
+library(here)
+library(tidycensus)
+library(sf)
+library(r5r)
+library(accessibility)
+library(maptiles)
+library(tidyterra)
+library(knitr)
+```
+
+## Load data
+
+The accessibility functions require a travel-time matrix and land use data. Some of the equity functions also require income data or group data.
+
+### Census block group data
+
+I'm going to assemble a data set at the census block-group level that includes the following variables:
+
+-   Census block ID (FIPS code)
+
+-   Population
+
+-   Majority white (true or false)
+
+-   Majority poverty (true or false)
+
+-   Median income
+
+-   Number of retail workers (home)
+
+-   Number of retail jobs
+
+-   Total number of jobs
+
+#### American community survey
+
+I can use the tidycensus package to get data on total population, race, and income.
+
+```{r, message=FALSE, warning=FALSE, results='hide'}
+
+variables <- c(total_pop = "B03002_001",
+               nh_white_pop = "B03002_003",
+               med_income = "B21004_001")
+
+RI_tracts <- get_acs(geography = "tract",
+                   variables = variables,
+                   state = "RI",
+                   year = 2024,
+                   geometry = TRUE,
+                   output = "wide") |>
+  rename(id = GEOID,
+         population = total_popE,
+         med_income = med_incomeE) |>
+  mutate(pct_nh_white = nh_white_popE / population) |>
+  mutate(majority_white = pct_nh_white > 0.5) |>
+  select(id, 
+         population,
+         majority_white,
+         med_income) |>
+  filter(population > 0)
+```
+
+Now I can visualize how median income varies across county tracts:
+
+```{r, message=FALSE}
+base_map <- get_tiles(RI_tracts,
+                      provider = "CartoDB.Positron",
+                      crop = TRUE,
+                      zoom = 9)
+
+ggplot(RI_tracts) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(aes(fill = med_income),
+          alpha = 0.5) +
+  scale_fill_viridis_c(name = "Annual\nMedian\nIncome",
+                       transform = "log2",
+                       breaks = breaks <- 8000*2^seq(0, 5),
+                       labels = paste0("$", formatC(breaks, 
+                                                    format = "d", 
+                                                    big.mark = ","))) +
+  theme_void()
+```
+
+And I can see which tracts are or are not majority white.
+
+```{r, message=FALSE}
+
+ggplot(RI_tracts) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(aes(fill = majority_white),
+          alpha = 0.5) +
+  scale_fill_brewer(type = "qual",
+                    name = "",
+                    labels = c("Majority non-white",
+                               "Majority white")) +
+  theme_void()
+```
+
+#### LODES Employment data
+
+I can get employment data by sector from the LEHD/LODES dataset, here: <https://lehd.ces.census.gov/data/#lodes>
+
+```{r, message=FALSE}
+
+wac_data <- read_csv("https://lehd.ces.census.gov/data/lodes/LODES8/ri/wac/ri_wac_S000_JT00_2023.csv.gz") |>
+  mutate(id = substr(as.character(w_geocode),1,11)) |>
+  group_by(id) |>
+  summarise(total_jobs = sum(C000),
+            retail_jobs = sum(CNS07))
+
+rac_data <- read_csv("https://lehd.ces.census.gov/data/lodes/LODES8/ri/rac/ri_rac_S000_JT00_2023.csv.gz") |>
+  mutate(id = substr(as.character(h_geocode),1,11)) |>
+  group_by(id) |>
+  summarise(retail_workers = sum(CNS07))
+```
+
+And I can join that data to the data I got from the American Community Survey.
+
+```{r, message=FALSE}
+land_use_data <- left_join(RI_tracts, wac_data) |>
+  left_join(rac_data)
+```
+
+I'll be calculating travel times from point to point, rather than from polygon to polygon, so I'll also convert my tract boundary polygons into points.
+
+```{r, warning=FALSE, message=FALSE}
+land_use_points <- land_use_data |>
+  st_centroid() |>
+  st_transform("WGS84")
+
+ggplot(land_use_points) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(color = "darkgreen",
+          shape = 20) +
+  theme_void()
+```
+
+### Travel time matrix
+
+The primary public transit provider in Rhode Island is RIPTA. My project folder includes a a directory called "networks" that includes the following files:
+
+-   A PBF file containing the OpenStreetMap network, downloaded from <https://extract.bbbike.org/>
+
+-   A GTFS file for RIPTA (I use <https://www.transit.land/operators> to find GTFS download links)
+
+I can use those as inputs to generate an r5r network. If you are using r5r for this first time, you'll first need to follow these install both the package itself and *Java Development Kit (JDK) 21* (see <https://ipeagit.github.io/r5r/>).
+
+```{r, message=FALSE, warning=FALSE, results='hide'}
+
+network <- here("networks") |>
+  build_network()
+```
+
+And I can calculate the travel time between all pairs of points census tract centroids.
+
+```{r}
+ttm <- travel_time_matrix(network,
+                          origins = land_use_points,
+                          destinations = land_use_points,
+                          mode = "TRANSIT",
+                          departure_datetime = 
+                            as.POSIXct("09-02-2026 16:00:00", 
+                                       format = "%d-%m-%Y %H:%M:%S"),
+                          max_trip_duration = 600)
+```
+
+## Calculate accessibility
+
+### Cumulative measure
+
+I can use the accessibility package to calculate the number of jobs within 30 minutes for each census tract. This would be a cumulative opportunities measure of accessibility.
+
+```{r, message=FALSE}
+access_cumulative <- cumulative_cutoff(travel_matrix = ttm,
+                                       land_use_data = land_use_points,
+                                       opportunity = "total_jobs",
+                                       travel_cost = "travel_time_p50",
+                                       cutoff = 30) |>
+  rename(all_jobs_30_min = total_jobs)
+
+land_use_data <- land_use_data |>
+  left_join(access_cumulative)
+
+ggplot(land_use_data) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(aes(fill = all_jobs_30_min),
+          alpha = 0.5,
+          color = NA) +
+  scale_fill_viridis_c(name = "Jobs within\n30 minutes\nby transit/walking",
+                       transform = "log2",
+                       limits = c(80, 100100),
+                       breaks = breaks <- 100*10^seq(0, 5),
+                       labels = formatC(breaks, format = "d", big.mark = ",")) +
+  theme_void()
+
+```
+
+### Gravity-based measure
+
+30 minutes is an arbitrary cutoff. We can at least make that boundary a little fuzzier by using a smoother decay function, like this one.
+
+```{r}
+
+logistic <- decay_logistic(cutoff = 30, sd = 10)
+
+travel_time <- seq(0, 60, by=1)
+weight <- unlist(logistic(travel_time))
+
+logistic_decay_demo <- tibble(travel_time = travel_time,
+                              weight = weight)
+
+ggplot(logistic_decay_demo) +
+  geom_line(aes(x = travel_time, y = weight))
+```
+
+Here's how access to jobs might look with that decay function.
+
+```{r, message=FALSE}
+
+access_gravity <- gravity(travel_matrix = ttm,
+                          land_use_data = land_use_points,
+                          opportunity = "total_jobs",
+                          travel_cost = "travel_time_p50",
+                          decay_function = decay_logistic(cutoff = 30, sd = 10)) |>
+  rename(all_jobs_gravity = total_jobs)
+
+land_use_data <- land_use_data |>
+  left_join(access_gravity)
+
+ggplot(land_use_data) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(aes(fill = all_jobs_gravity),
+          alpha = 0.5,
+          color = NA) +
+  scale_fill_viridis_c(name = "Transit accessibility\nto jobs",
+                       transform = "log2",
+                       limits = c(80, 100100),
+                       breaks = breaks <- 100*10^seq(0, 5),
+                       labels = formatC(breaks, format = "d", big.mark = ",")) +
+  theme_void()
+```
+
+Does it make a difference whether you use a logistic decay function or a cumulative opportunities measure (i.e. a step decay function)? Let's see.
+
+```{r}
+
+land_use_data |>
+  st_drop_geometry() |>
+  select(id, all_jobs_30_min, all_jobs_gravity) |>
+  arrange(desc(all_jobs_30_min)) |>
+  mutate(cumul_rank = seq(1, nrow(land_use_data), by=1)) |>
+  arrange(desc(all_jobs_gravity)) |>
+  mutate(grav_rank = seq(1, nrow(land_use_data), by=1)) |>
+  filter(cumul_rank < 16 | grav_rank < 16) |>
+  kable(digits = 0)
+```
+
+The two highest-ranking tracts in terms of the cumulative opportunity measure are also the two highest-ranking tracts in terms of the gravity-based measure. Four of the top five tracts for cumulative opportunities measures are also in the top five for gravity measures, and seven of the top ten for cumulative opportunities measures are in the top ten for gravity measures.
+
+```{r, warning=FALSE}
+
+ggplot(land_use_data) +
+  geom_point(aes(x = all_jobs_30_min,
+                 y = all_jobs_gravity)) +
+  geom_line(aes(x = all_jobs_30_min,
+                y = all_jobs_30_min),
+            lty = "dashed") +
+  theme_bw()
+```
+
+```{r}
+cor.test(land_use_data$all_jobs_30_min,
+         land_use_data$all_jobs_gravity)
+```
+
+### Travel time to n closest
+
+I can also use retail jobs as a proxy for retail shopping opportunities, and I might consider (arbitrarily, for purposes of this example) that the a medium-sized retail store would have twenty employees. Maybe I think that a minimum level of accessibility is achieved when a person has five different retail stores to choose from within a reasonable travel time, so a good accessibility measure might be the minimum travel time to get to the fifth-closest retail store (or to reach the 100th closest retail job).
+
+```{r, message=FALSE}
+
+nth_retail <-cost_to_closest(travel_matrix = ttm,
+                             land_use_data = land_use_points,
+                             opportunity = "retail_jobs",
+                             travel_cost = "travel_time_p50",
+                             n = 100) |>
+  mutate(time_to_5_stores = travel_time_p50+0.5)
+
+land_use_data <- land_use_data |>
+  left_join(nth_retail)
+
+ggplot(land_use_data) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(aes(fill = time_to_5_stores),
+          alpha = 0.5,
+          color = NA) +
+  scale_fill_viridis_c(name = "Travel time to\n5th-closest store",
+                       direction = -1,
+                       transform = "log2") +
+  theme_void()
+
+
+```
+
+### Floating Catchment Area
+
+The floating catchment area accessibility indicator account for competition among users. This might be relevant if we look at access to retail jobs by retail workers. Being close to a potential job might be less useful to a worker if many other workers are also close to that job.
+
+```{r, message=FALSE}
+fca_retail = floating_catchment_area(travel_matrix = ttm,
+                                     land_use_data = land_use_points,
+                                     opportunity = "retail_jobs",
+                                     demand = "retail_workers",
+                                     travel_cost = "travel_time_p50",
+                                     decay_function = decay_logistic(30, 10),
+                                     method = "bfca")  |>
+  rename(fca_retail = retail_jobs)
+
+land_use_data <- land_use_data |>
+  left_join(fca_retail)
+
+ggplot(land_use_data) +
+  geom_spatraster_rgb(data = base_map) +
+  geom_sf(aes(fill = fca_retail),
+          alpha = 0.5,
+          color = NA) +
+  scale_fill_viridis_c(name = "Access to\nretail jobs\nby retail workers") +
+  theme_void()
+```
+
+## Calculate inequality
+
+The accessibility package includes a few
+
+### Palma ratio
+
+The Palma ratio relates the accessibility of the top ten percent (in terms of the distribution of something else, like income) to that of the bottom forty percent.
+
+```{r}
+palma_ratio(accessibility_data = access_gravity,
+            sociodemographic_data = land_use_data,
+            opportunity = "all_jobs_gravity",
+            population = "population",
+            income = "med_income") |>
+  kable()
+```
+
+The Palma ratio is 0.25, which means that the highest-income ten percent have about a quarter of the total access that the lowest-income forty percent have (which is what you might expect if access was evenly distributed).
+
+### Simple correlation
+
+We could also just measure the degree to which access is correlated with income (and we can plot that relationship).
+
+```{r}
+cor.test(land_use_data$all_jobs_gravity,
+         land_use_data$med_income)
+```
+
+And what we see is that higher median incomes in a census tract is correlated with lower accessibility.
+
+### Gini index
+
+The gini index evaluates the equality of a distribution. A value of zero means access (in this case) is evenly distributed across all census tracts, and a value of one would mean that only one tract has any accessibility and the rest have none.
+
+```{r}
+gini_index(accessibility_data = access_gravity,
+           sociodemographic_data = land_use_data,
+           opportunity = "all_jobs_gravity",
+           population = "population")
+```
+
+The value of 0.633 might suggest moderate concentration of accessibility (which we can also observe be looking at the accessibility map). It has nothing to do with whether this concentration is associated with a concentration of wealth or some other advantage.
+
+### Theil's T
+
+Theil's T can be used to measure the inequality between and within groups. Lower values indicate greater equality.
+
+```{r}
+theil_t(accessibility_data = access_gravity,
+        sociodemographic_data = land_use_data,
+        socioeconomic_groups = "majority_white",
+        population = "population",
+        opportunity = "all_jobs_gravity") 
+```
